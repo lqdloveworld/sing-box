@@ -1,0 +1,35 @@
+services:
+  sing-box:
+    # 方式 A（推荐）：直接使用你 Fork 仓库自动构建发布的 GHCR 镜像（推送/同步主仓库后自动更新）
+    image: ghcr.io/lqdloveworld/sing-box:latest
+
+    # 方式 B（免构建备选）：如果不想用自建镜像，也可继续用 image: fscarmen/sb，并取消下面两行注释挂载 custom 目录：
+    # volumes:
+    #   - ./custom:/sing-box/custom:ro
+    # entrypoint: ["/bin/bash", "/sing-box/custom/entrypoint.sh"]
+
+    pull_policy: always
+    container_name: sing-box
+    restart: always
+    network_mode: host
+    environment:
+      - START_PORT=8800
+      - SERVER_IP=你的服务器公网IP
+      - XTLS_REALITY=true
+      - HYSTERIA2=true
+      - TUIC=true
+      - SHADOWTLS=false
+      - SHADOWSOCKS=false
+      - TROJAN=false
+      - VMESS_WS=true
+      - VLESS_WS=true
+      - H2_REALITY=false
+      - GRPC_REALITY=true
+      - ANYTLS=true
+      - SNELL=false
+      - UUID=7c2b9e4a-3f1d-4a6b-9c8e-2d5f7a1b3c4d
+      - CDN=www.visa.com.sg
+      - NODE_NAME=ussv
+      - ARGO_DOMAIN=ussv.liqingdian.top
+      - ARGO_AUTH=你的ARGO_TOKEN或JSON
+      - REALITY_PRIVATE=你的REALITY私钥(可留空自动生成)
