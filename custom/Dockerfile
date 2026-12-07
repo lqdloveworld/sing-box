@@ -28,8 +28,8 @@ COPY docker_init.sh /sing-box/init.sh
 COPY custom/ /sing-box/custom/
 
 RUN set -ex && \
-  apk add --no-cache wget nginx bash openssl && \
-  mkdir -p /sing-box/cert /sing-box/conf /sing-box/subscribe /sing-box/logs && \
+  apk add --no-cache wget nginx bash openssl xxd && \
+  mkdir -p /sing-box/cert /sing-box/conf /sing-box/subscribe /sing-box/logs /sing-box/www && \
   sed -i 's/\r$//' /sing-box/init.sh /sing-box/custom/*.sh /sing-box/custom/*.yaml && \
   chmod +x /sing-box/init.sh /sing-box/custom/*.sh && \
   rm -rf /var/cache/apk/*

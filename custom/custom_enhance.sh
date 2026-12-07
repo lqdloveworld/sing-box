@@ -1,67 +1,162 @@
 #!/usr/bin/env bash
+# 核心增强脚本：协议回落伪装、BT 阻断、Nginx 加固、移动端专属订阅及防火墙端口放行清单生成
 set -e
 
 WORK_DIR="${WORK_DIR:-/sing-box}"
 SUB_DIR="${WORK_DIR}/subscribe"
+CONF_DIR="${WORK_DIR}/conf"
+WWW_DIR="${WORK_DIR}/www"
 CUSTOM_DIR="${CUSTOM_DIR:-${WORK_DIR}/custom}"
 NGINX_CONF_FILE="${NGINX_CONF_FILE:-/etc/nginx/nginx.conf}"
+JQ_BIN="${JQ_BIN:-${WORK_DIR}/jq}"
+if [ ! -x "${JQ_BIN}" ] && command -v jq >/dev/null 2>&1; then
+  JQ_BIN=$(command -v jq)
+fi
 
-echo "[custom] 正在保留原版全部订阅，并新增手机端专用订阅 (/clash-mobile 与 /mobile)..."
+PORT_NGINX="${PORT_NGINX:-${START_PORT:-8080}}"
 
-# 1. 提取当前实际的订阅根地址与 UUID (兼容固定 Argo 域名和临时 TryCloudflare 隧道)
+echo "[custom] 正在应用抗主动探测加固、生成手机端专属订阅及防火墙端口清单..."
+
+# 工具函数：安全修改可能带有顶部 // 注释的 sing-box JSONC 配置文件
+apply_jq_conf() {
+  local file="$1"
+  shift
+  [ -s "${file}" ] || return 0
+  local comments body tmp_out
+  comments=$(grep '^[[:space:]]*//' "${file}" || true)
+  body=$(sed '/^[[:space:]]*\/\//d' "${file}")
+  tmp_out=$(mktemp)
+  if [ -n "${comments}" ]; then
+    printf '%s\n' "${comments}" > "${tmp_out}"
+  fi
+  "${JQ_BIN}" "$@" <<< "${body}" | tr -d '\r' >> "${tmp_out}"
+  mv -f "${tmp_out}" "${file}"
+}
+
+# 1. 准备本地伪装静态站点（供 Hysteria2 HTTP/3 masquerade 与 Trojan/Nginx 回落响应主动探测）
+mkdir -p "${WWW_DIR}"
+cat > "${WWW_DIR}/index.html" << 'EOF'
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Edge Gateway Service</title>
+  <style>
+    body { font-family: Georgia, serif; margin: 4rem auto; max-width: 640px; padding: 0 1.5rem; color: #1f2328; line-height: 1.6; }
+    h1 { font-size: 1.5rem; border-bottom: 1px solid #d0d7de; padding-bottom: 0.5rem; }
+    p { color: #57606a; font-size: 0.95rem; }
+  </style>
+</head>
+<body>
+  <h1>Service Node Online</h1>
+  <p>The edge transport endpoint is operating normally. Direct directory listing is disabled.</p>
+</body>
+</html>
+EOF
+
+# 2. 结构化加固 sing-box 服务端配置
+if [ -x "${JQ_BIN}" ]; then
+  # (a) 同步服务端 Reality short_id 为非空派生值
+  if [ -n "${REALITY_SHORT_ID}" ]; then
+    for rfile in \
+      "${CONF_DIR}/11_xtls-reality_inbounds.json" \
+      "${CONF_DIR}/19_h2-reality_inbounds.json" \
+      "${CONF_DIR}/20_grpc-reality_inbounds.json"; do
+      apply_jq_conf "${rfile}" --arg sid "${REALITY_SHORT_ID}" '.inbounds[0].tls.reality.short_id = [$sid]'
+    done
+  fi
+
+  # (b) Hysteria2 注入本地 HTTP/3 网页回落伪装（探测器无密码访问时返回正常网页）
+  apply_jq_conf "${CONF_DIR}/12_hysteria2_inbounds.json" \
+    --arg www "${WWW_DIR}" \
+    '.inbounds[0].masquerade = {"type": "file", "directory": $www}'
+
+  # (c) Trojan 注入本地 Nginx 回落（消除未授权探测立即断连特征）
+  apply_jq_conf "${CONF_DIR}/16_trojan_inbounds.json" \
+    --argjson port "${PORT_NGINX}" \
+    '.inbounds[0].fallback = {"server": "127.0.0.1", "server_port": $port}'
+
+  # (d) 服务端路由阻断 BitTorrent 协议（防客户端后台 P2P 产生海量特征连接或引发机房投诉）
+  if [ -s "${CONF_DIR}/03_route.json" ]; then
+    apply_jq_conf "${CONF_DIR}/03_route.json" '
+      if any(.route.rules[]?; (.protocol // []) | index("bittorrent")) then .
+      else
+        .route.rules = (
+          [.route.rules[0]] +
+          [{"protocol": ["bittorrent"], "action": "reject"}] +
+          (.route.rules[1:] // [])
+        )
+      end
+    '
+  fi
+fi
+
+# 校验加固后的 sing-box 配置合法性
+if [ -x "${WORK_DIR}/sing-box" ] && [ -d "${CONF_DIR}" ]; then
+  "${WORK_DIR}/sing-box" check -C "${CONF_DIR}"
+fi
+
+# 3. 提取当前实际的订阅根地址与 UUID（兼容固定 Argo 域名和临时 TryCloudflare 隧道）
 BASE_SUB_URL=""
 if [ -s "${SUB_DIR}/qr" ]; then
   BASE_SUB_URL=$(grep -Eo 'https?://[^[:space:]"'"'"']+/auto' "${SUB_DIR}/qr" | head -n1 | sed 's#/auto$##')
 fi
 ACTUAL_ARGO_DOMAIN=""
 ACTUAL_UUID=""
-if [ -n "$BASE_SUB_URL" ]; then
-  ACTUAL_ARGO_DOMAIN=$(sed -E 's#^https?://([^/]+)/.*#\1#' <<< "$BASE_SUB_URL")
-  ACTUAL_UUID=$(sed -E 's#^https?://[^/]+/([^/]+)$#\1#' <<< "$BASE_SUB_URL")
+if [ -n "${BASE_SUB_URL}" ]; then
+  ACTUAL_ARGO_DOMAIN=$(sed -E 's#^https?://([^/]+)/.*#\1#' <<< "${BASE_SUB_URL}")
+  ACTUAL_UUID=$(sed -E 's#^https?://[^/]+/([^/]+)$#\1#' <<< "${BASE_SUB_URL}")
 else
   ACTUAL_ARGO_DOMAIN="${ARGO_DOMAIN}"
   ACTUAL_UUID="${UUID}"
 fi
 
 SELF_DOMAIN_RULE=""
-if [ -n "$ACTUAL_ARGO_DOMAIN" ]; then
+if [ -n "${ACTUAL_ARGO_DOMAIN}" ]; then
   SELF_DOMAIN_RULE="  - DOMAIN,${ACTUAL_ARGO_DOMAIN},DIRECT"
 fi
 
-# 2. 基于原版 proxies 在内存中构建手机端干净节点列表（绝不改动原版 /clash、/proxies 等任何原有订阅文件）
+# 4. 基于原版 proxies 在内存中构建手机端订阅（原版 /clash、/proxies 等全部订阅保持不变）
 if [ -s "${SUB_DIR}/proxies" ]; then
   MOBILE_PROXIES_FILE=$(mktemp)
-  cp -f "${SUB_DIR}/proxies" "$MOBILE_PROXIES_FILE"
+  cp -f "${SUB_DIR}/proxies" "${MOBILE_PROXIES_FILE}"
 
-  # (a) 移除 grpc-reality 中的空值语法 "flow: ,"，防止移动端严格 YAML 解析器报错
-  sed -E -i 's/flow:[[:space:]]*,[[:space:]]*//g' "$MOBILE_PROXIES_FILE"
-
-  # (b) 将 smux 整数参数去掉引号，兼容 Stash / Clash Mi 等严格类型检查
-  sed -E -i "s/max-connections:[[:space:]]*'([0-9]+)'/max-connections: \1/g; s/min-streams:[[:space:]]*'([0-9]+)'/min-streams: \1/g" "$MOBILE_PROXIES_FILE"
-
-  # (c) 将手机端 Argo 隧道下的 vmess-ws 升级为 443 + TLS + SNI
-  if [ -n "$ACTUAL_ARGO_DOMAIN" ] && grep -q 'vmess-ws.*port: 80,.*tls: false' "$MOBILE_PROXIES_FILE"; then
-    sed -E -i "/vmess-ws/ s#port: 80, (uuid: [^,]+, udp: true,) tls: false,#port: 443, \1 tls: true, servername: ${ACTUAL_ARGO_DOMAIN},#" "$MOBILE_PROXIES_FILE"
+  # 修复移动端严格 YAML 解析器兼容性与 Argo 443 TLS
+  sed -E -i 's/flow:[[:space:]]*,[[:space:]]*//g' "${MOBILE_PROXIES_FILE}"
+  sed -E -i "s/max-connections:[[:space:]]*'([0-9]+)'/max-connections: \1/g; s/min-streams:[[:space:]]*'([0-9]+)'/min-streams: \1/g" "${MOBILE_PROXIES_FILE}"
+  if [ -n "${ACTUAL_ARGO_DOMAIN}" ] && grep -q 'vmess-ws.*port: 80,.*tls: false' "${MOBILE_PROXIES_FILE}"; then
+    sed -E -i "/vmess-ws/ s#port: 80, (uuid: [^,]+, udp: true,) tls: false,#port: 443, \1 tls: true, servername: ${ACTUAL_ARGO_DOMAIN},#" "${MOBILE_PROXIES_FILE}"
   fi
 
-  # 提取全部节点名称，构造策略组节点列表
+  # 区分直连高速节点与 Argo CDN 保底节点，避免日常测速误切慢速 CDN，并消除多端口高频并发心跳
   ALL_NODE_LINES=""
+  DIRECT_NODE_LINES=""
+  WS_NODE_LINES=""
   AI_NODE_LINES=""
   while IFS= read -r nline; do
-    nname=$(sed -n 's/^[[:space:]]*-[[:space:]]*{[[:space:]]*name:[[:space:]]*"\([^"]*\)".*/\1/p' <<< "$nline")
-    [ -z "$nname" ] && continue
-    ALL_NODE_LINES+="      - \"${nname}\""$'\n'
-    if ! grep -Eiq '🇭🇰|港|hk|hongkong|hong kong' <<< "$nname"; then
-      AI_NODE_LINES+="      - \"${nname}\""$'\n'
+    nname=$(sed -n 's/^[[:space:]]*-[[:space:]]*{[[:space:]]*name:[[:space:]]*"\([^"]*\)".*/\1/p' <<< "${nline}")
+    [ -z "${nname}" ] && continue
+    entry="      - \"${nname}\""$'\n'
+    ALL_NODE_LINES+="${entry}"
+    if [[ "${nname}" == *"vless-ws-tls"* || "${nname}" == *"vmess-ws"* ]]; then
+      WS_NODE_LINES+="${entry}"
+    else
+      DIRECT_NODE_LINES+="${entry}"
     fi
-  done < "$MOBILE_PROXIES_FILE"
+    if ! grep -Eiq '🇭🇰|港|hk|hongkong|hong kong' <<< "${nname}"; then
+      AI_NODE_LINES+="${entry}"
+    fi
+  done < "${MOBILE_PROXIES_FILE}"
 
-  [ -z "$AI_NODE_LINES" ] && AI_NODE_LINES="$ALL_NODE_LINES"
-  PROXIES_BODY=$(sed '1d' "$MOBILE_PROXIES_FILE")
-  rm -f "$MOBILE_PROXIES_FILE"
+  [ -z "${AI_NODE_LINES}" ] && AI_NODE_LINES="${ALL_NODE_LINES}"
+  FAST_POOL_LINES="${DIRECT_NODE_LINES:-${ALL_NODE_LINES}}"
+  FALLBACK_POOL_LINES="${DIRECT_NODE_LINES}${WS_NODE_LINES}"
+  [ -z "${FALLBACK_POOL_LINES}" ] && FALLBACK_POOL_LINES="${ALL_NODE_LINES}"
 
-  # 3. 单独新增手机端专属 Clash 订阅文件: /sing-box/subscribe/clash-mobile
-  #    原版 /sing-box/subscribe/clash 保持 100% 原样不变！
+  PROXIES_BODY=$(sed '1d' "${MOBILE_PROXIES_FILE}")
+  rm -f "${MOBILE_PROXIES_FILE}"
+
   cat > "${SUB_DIR}/clash-mobile" << EOF
 mixed-port: 7890
 allow-lan: true
@@ -140,22 +235,33 @@ proxy-groups:
   - name: 🚀 节点选择
     type: select
     proxies:
+      - 🛡️ 自动容灾
       - ♻️ 自动选择
       - DIRECT
 ${ALL_NODE_LINES%$'\n'}
 
+  - name: 🛡️ 自动容灾
+    type: fallback
+    url: https://www.gstatic.com/generate_204
+    interval: 600
+    lazy: true
+    proxies:
+${FALLBACK_POOL_LINES%$'\n'}
+
   - name: ♻️ 自动选择
     type: url-test
     url: https://www.gstatic.com/generate_204
-    interval: 300
+    interval: 600
     tolerance: 50
+    lazy: true
     proxies:
-${ALL_NODE_LINES%$'\n'}
+${FAST_POOL_LINES%$'\n'}
 
   - name: ▶️ YouTube
     type: select
     proxies:
       - 🚀 节点选择
+      - 🛡️ 自动容灾
       - ♻️ 自动选择
 ${ALL_NODE_LINES%$'\n'}
 
@@ -163,6 +269,7 @@ ${ALL_NODE_LINES%$'\n'}
     type: select
     proxies:
       - 🚀 节点选择
+      - 🛡️ 自动容灾
       - ♻️ 自动选择
 ${AI_NODE_LINES%$'\n'}
 
@@ -170,6 +277,7 @@ ${AI_NODE_LINES%$'\n'}
     type: select
     proxies:
       - 🚀 节点选择
+      - 🛡️ 自动容灾
       - ♻️ 自动选择
 ${ALL_NODE_LINES%$'\n'}
 
@@ -178,7 +286,7 @@ ${ALL_NODE_LINES%$'\n'}
     proxies:
       - DIRECT
       - 🚀 节点选择
-      - ♻️ 自动选择
+      - 🛡️ 自动容灾
 
   - name: 🛑 全球拦截
     type: select
@@ -190,14 +298,14 @@ ${ALL_NODE_LINES%$'\n'}
     type: select
     proxies:
       - 🚀 节点选择
-      - ♻️ 自动选择
+      - 🛡️ 自动容灾
       - DIRECT
 
 EOF
 
   if [ -s "${CUSTOM_DIR}/clash_rules.yaml" ]; then
-    if [ -n "$SELF_DOMAIN_RULE" ]; then
-      awk -v self_rule="$SELF_DOMAIN_RULE" '
+    if [ -n "${SELF_DOMAIN_RULE}" ]; then
+      awk -v self_rule="${SELF_DOMAIN_RULE}" '
         /^rules:/ { print; print self_rule; next }
         { print }
       ' "${CUSTOM_DIR}/clash_rules.yaml" >> "${SUB_DIR}/clash-mobile"
@@ -215,27 +323,27 @@ EOF
   fi
 fi
 
-# 4. 单独新增手机版小火箭增强文件 /sing-box/subscribe/shadowrocket-mobile（原版 /shadowrocket 同样保留不动）
+# 5. 新增手机版小火箭增强订阅 /shadowrocket-mobile（原版 /shadowrocket 保留不动）
 if [ -s "${SUB_DIR}/shadowrocket" ]; then
   SR_DECODED=$(base64 -d "${SUB_DIR}/shadowrocket" 2>/dev/null || true)
-  if [ -n "$SR_DECODED" ]; then
+  if [ -n "${SR_DECODED}" ]; then
     SR_FIXED=""
     while IFS= read -r line; do
-      [ -z "$line" ] && continue
-      if [[ "$line" == tuic://* ]]; then
-        line=$(sed 's/@\[\[/\@\[/g; s/\]\]:/\]:/g' <<< "$line")
+      [ -z "${line}" ] && continue
+      if [[ "${line}" == tuic://* ]]; then
+        line=$(sed 's/@\[\[/\@\[/g; s/\]\]:/\]:/g' <<< "${line}")
       fi
-      if [[ "$line" == vmess://* && "$line" == *vmess-ws* && "$line" != *"tls=1"* && -n "$ACTUAL_ARGO_DOMAIN" ]]; then
-        b64_part=$(sed -E 's#^vmess://([^?]+)\?.*#\1#' <<< "$line")
-        query_part=$(sed -E 's#^vmess://[^?]+\?(.*)#\1#' <<< "$line")
-        decoded_b64=$(printf '%s' "$b64_part" | base64 -d 2>/dev/null || true)
-        if [[ "$decoded_b64" == *:80 ]]; then
+      if [[ "${line}" == vmess://* && "${line}" == *vmess-ws* && "${line}" != *"tls=1"* && -n "${ACTUAL_ARGO_DOMAIN}" ]]; then
+        b64_part=$(sed -E 's#^vmess://([^?]+)\?.*#\1#' <<< "${line}")
+        query_part=$(sed -E 's#^vmess://[^?]+\?(.*)#\1#' <<< "${line}")
+        decoded_b64=$(printf '%s' "${b64_part}" | base64 -d 2>/dev/null || true)
+        if [[ "${decoded_b64}" == *:80 ]]; then
           new_b64=$(printf '%s' "${decoded_b64%:80}:443" | base64 -w0)
           line="vmess://${new_b64}?${query_part}&tls=1&sni=${ACTUAL_ARGO_DOMAIN}&allowInsecure=0"
         fi
       fi
       SR_FIXED+="${line}"$'\n'
-    done <<< "$SR_DECODED"
+    done <<< "${SR_DECODED}"
     DISPLAY_NAME="${NODE_NAME:-sing-box}"
     printf '%s' "STATUS=🚀 ${DISPLAY_NAME} 手机订阅"$'\n'"${SR_FIXED}" | sed '/^$/d' | base64 -w0 > "${SUB_DIR}/shadowrocket-mobile"
   else
@@ -243,66 +351,155 @@ if [ -s "${SUB_DIR}/shadowrocket" ]; then
   fi
 fi
 
-# 5. 在 Nginx 中保留原有的 /auto 等全部路由不动，单独新增 /mobile 手机自适应路由
-if [ -s "$NGINX_CONF_FILE" ] && [ -n "$ACTUAL_UUID" ] && ! grep -q 'mobile_path' "$NGINX_CONF_FILE"; then
-  awk -v uuid="$ACTUAL_UUID" -v sub_dir="$SUB_DIR" '
-    /http[[:space:]]*\{/ {
-      print
-      print "    map $http_user_agent $mobile_path {"
-      print "      default                                /clash-mobile;"
-      print "      ~*ShadowRocket                         /shadowrocket-mobile;"
-      print "      ~*v2ray|hiddify|streisand              /v2rayn;"
-      print "      ~*Throne|Neko                          /throne;"
-      print "      ~*SFM|SFI|SFA|sing-box                 /sing-box;"
-      print "      ~*clash|mihomo|stash|surfboard|karing  /clash-mobile;"
-      print "    }"
-      next
-    }
-    /location ~ \^\/.*\/auto/ {
-      print "      # 新增手机端自适应订阅 (/mobile)"
-      print "      location = /" uuid "/mobile {"
-      print "        default_type '\''text/plain; charset=utf-8'\'';"
-      print "        add_header profile-update-interval 24;"
-      print "        alias " sub_dir "$mobile_path;"
-      print "      }"
-      print ""
-    }
-    { print }
-  ' "$NGINX_CONF_FILE" > "${NGINX_CONF_FILE}.tmp" && mv -f "${NGINX_CONF_FILE}.tmp" "$NGINX_CONF_FILE"
+# 6. 加固 Nginx：关闭目录遍历 autoindex、挂载根路径伪装页，并新增 /mobile 手机自适应路由
+if [ -s "${NGINX_CONF_FILE}" ]; then
+  sed -i 's/autoindex[[:space:]]\+on;/autoindex off;/g' "${NGINX_CONF_FILE}"
+  if [ -n "${ACTUAL_UUID}" ] && ! grep -q 'mobile_path' "${NGINX_CONF_FILE}"; then
+    awk -v uuid="${ACTUAL_UUID}" -v sub_dir="${SUB_DIR}" -v www_dir="${WWW_DIR}" '
+      /http[[:space:]]*\{/ {
+        print
+        print "    map $http_user_agent $mobile_path {"
+        print "      default                                /clash-mobile;"
+        print "      ~*ShadowRocket                         /shadowrocket-mobile;"
+        print "      ~*v2ray|hiddify|streisand              /v2rayn;"
+        print "      ~*Throne|Neko                          /throne;"
+        print "      ~*SFM|SFI|SFA|sing-box                 /sing-box;"
+        print "      ~*clash|mihomo|stash|surfboard|karing  /clash-mobile;"
+        print "    }"
+        next
+      }
+      /location ~ \^\/.*\/auto/ {
+        print "      # 伪装静态首页（供主动探测回落响应）"
+        print "      location = / {"
+        print "        root " www_dir ";"
+        print "        index index.html;"
+        print "      }"
+        print ""
+        print "      # 新增手机端自适应订阅 (/mobile)"
+        print "      location = /" uuid "/mobile {"
+        print "        default_type '\''text/plain; charset=utf-8'\'';"
+        print "        add_header profile-update-interval 24;"
+        print "        alias " sub_dir "$mobile_path;"
+        print "      }"
+        print ""
+      }
+      { print }
+    ' "${NGINX_CONF_FILE}" > "${NGINX_CONF_FILE}.tmp" && mv -f "${NGINX_CONF_FILE}.tmp" "${NGINX_CONF_FILE}"
+  fi
 fi
 
-# 6. 在 /sing-box/list 原有订阅列表下方，无缝插入新增的手机专用订阅链接（原有链接 100% 原样保留）
-if [ -n "$BASE_SUB_URL" ] && [ -s "${WORK_DIR}/list" ]; then
-  awk -v base="$BASE_SUB_URL" '
-    index($0, base "/clash") > 0 && substr($0, index($0, base "/clash") + length(base "/clash"), 1) !~ /[a-zA-Z0-9_-]/ {
-      print
-      print ""
-      print "Clash 手机订阅 (苹果/安卓 Clash 专用):"
-      print base "/clash-mobile"
-      next
-    }
-    index($0, base "/shadowrocket") > 0 {
-      # 若原行末尾带有颜色复位符 \033[0m，把新增项插在颜色复位之前，保持一致的黄色高亮风格
-      reset_pos = index($0, "\033[0m")
-      if (reset_pos > 0) {
-        prefix = substr($0, 1, reset_pos - 1)
-        suffix = substr($0, reset_pos)
-        print prefix
-        print ""
-        print "手机自适应订阅 (苹果/安卓 Clash、小火箭、v2rayNG 一链通用):"
-        print base "/mobile" suffix
-      } else {
+# 7. 从真实生效的 conf/*_inbounds.json 提取端口，生成《防火墙 / 云安全组放行清单》 (/sing-box/ports)
+PORTS_FILE="${WORK_DIR}/ports"
+UFW_CMDS=()
+IPT_CMDS=()
+TABLE_ROWS=""
+
+if [ -x "${JQ_BIN}" ] && [ -d "${CONF_DIR}" ]; then
+  shopt -s nullglob
+  for cfile in "${CONF_DIR}"/[0-9][0-9]_*_inbounds.json; do
+    body=$(sed '/^[[:space:]]*\/\//d' "${cfile}")
+    while IFS='|' read -r tag itype listen lport; do
+      [ -z "${lport}" ] || [ "${lport}" = "null" ] && continue
+      proto_label="${tag#"${NODE_NAME:-sing-box}" }"
+      [ -z "${proto_label}" ] && proto_label="${itype}"
+
+      if [ "${listen}" = "127.0.0.1" ]; then
+        TABLE_ROWS+=$(printf "%-18s %-11s %-11s %s\n" "${proto_label}" "(Argo隧道)" "内部回源" "🔒 无需开放任何公网端口")$'\n'
+        continue
+      fi
+
+      case "${itype}" in
+        hysteria2|tuic)
+          trans_str="UDP"
+          UFW_CMDS+=( "ufw allow ${lport}/udp" )
+          IPT_CMDS+=( "iptables -I INPUT -p udp --dport ${lport} -j ACCEPT" )
+          ;;
+        shadowsocks|snell)
+          trans_str="TCP+UDP"
+          UFW_CMDS+=( "ufw allow ${lport}/tcp" "ufw allow ${lport}/udp" )
+          IPT_CMDS+=( "iptables -I INPUT -p tcp --dport ${lport} -j ACCEPT" "iptables -I INPUT -p udp --dport ${lport} -j ACCEPT" )
+          ;;
+        *)
+          trans_str="TCP"
+          UFW_CMDS+=( "ufw allow ${lport}/tcp" )
+          IPT_CMDS+=( "iptables -I INPUT -p tcp --dport ${lport} -j ACCEPT" )
+          ;;
+      esac
+      TABLE_ROWS+=$(printf "%-18s %-11s %-11s %s\n" "${proto_label}" "${lport}" "${trans_str}" "✅ 必须放行 入站 ${trans_str} ${lport}")$'\n'
+    done < <("${JQ_BIN}" -r '.inbounds[] | [(.tag // ""), (.type // ""), (.listen // "::"), ((.listen_port // "") | tostring)] | join("|")' <<< "${body}" | tr -d '\r')
+  done
+  shopt -u nullglob
+fi
+
+TABLE_ROWS+=$(printf "%-18s %-11s %-11s %s\n" "nginx (本地反代)" "${PORT_NGINX}" "127.0.0.1" "🚫 仅本地监听，严禁公网放行")$'\n'
+
+UFW_JOINED=""
+IPT_JOINED=""
+if [ "${#UFW_CMDS[@]}" -gt 0 ]; then
+  printf -v UFW_JOINED '%s && ' "${UFW_CMDS[@]}"
+  UFW_JOINED="${UFW_JOINED% && }"
+  printf -v IPT_JOINED '%s && ' "${IPT_CMDS[@]}"
+  IPT_JOINED="${IPT_JOINED% && }"
+else
+  UFW_JOINED="# 当前仅启用 Argo 隧道协议，无需在防火墙/安全组开放任何入站业务端口！"
+  IPT_JOINED="# 无需放行额外公网入站端口"
+fi
+
+cat > "${PORTS_FILE}" << EOF
+==================== 防火墙 / 云安全组放行清单 ====================
+已启用协议         公网端口    传输协议    云安全组 / 防火墙操作
+-------------------------------------------------------------------
+${TABLE_ROWS%$'\n'}
+-------------------------------------------------------------------
+伪装参数摘要:
+  Reality 借用目标 (REALITY_SNI) : ${REALITY_SNI:-默认} (short_id: ${REALITY_SHORT_ID:-无}, 指纹: ${REALITY_FP:-chrome})
+  TLS 证书域名     (TLS_SNI)     : ${TLS_SNI:-默认} (~10年免维护去模板化证书)
+
+宿主机防火墙一键放行参考命令:
+  UFW     : ${UFW_JOINED}
+  iptables: ${IPT_JOINED}
+  快捷查看: docker exec -it sing-box cat ports
+===================================================================
+EOF
+
+# 8. 在 /sing-box/list 中插入手机专用订阅链接，并在末尾附上端口放行清单后统一输出
+if [ -s "${WORK_DIR}/list" ]; then
+  if [ -n "${BASE_SUB_URL}" ] && ! grep -q '/clash-mobile' "${WORK_DIR}/list"; then
+    awk -v base="${BASE_SUB_URL}" '
+      index($0, base "/clash") > 0 && substr($0, index($0, base "/clash") + length(base "/clash"), 1) !~ /[a-zA-Z0-9_-]/ {
         print
         print ""
-        print "\033[33m\033[01m手机自适应订阅 (苹果/安卓 Clash、小火箭、v2rayNG 一链通用):"
-        print base "/mobile\033[0m"
+        print "Clash 手机订阅 (苹果/安卓 Clash 专用):"
+        print base "/clash-mobile"
+        next
       }
-      next
-    }
-    { print }
-  ' "${WORK_DIR}/list" > "${WORK_DIR}/list.tmp" && mv -f "${WORK_DIR}/list.tmp" "${WORK_DIR}/list"
+      index($0, base "/shadowrocket") > 0 {
+        reset_pos = index($0, "\033[0m")
+        if (reset_pos > 0) {
+          prefix = substr($0, 1, reset_pos - 1)
+          suffix = substr($0, reset_pos)
+          print prefix
+          print ""
+          print "手机自适应订阅 (苹果/安卓 Clash、小火箭、v2rayNG 一链通用):"
+          print base "/mobile" suffix
+        } else {
+          print
+          print ""
+          print "\033[33m\033[01m手机自适应订阅 (苹果/安卓 Clash、小火箭、v2rayNG 一链通用):"
+          print base "/mobile\033[0m"
+        }
+        next
+      }
+      { print }
+    ' "${WORK_DIR}/list" > "${WORK_DIR}/list.tmp" && mv -f "${WORK_DIR}/list.tmp" "${WORK_DIR}/list"
+  fi
 
-  echo "[custom] 新增手机订阅链接:"
-  echo "  - Clash 手机订阅: ${BASE_SUB_URL}/clash-mobile"
-  echo "  - 手机自适应订阅: ${BASE_SUB_URL}/mobile"
+  if ! grep -q '防火墙 / 云安全组放行清单' "${WORK_DIR}/list"; then
+    printf '\n' >> "${WORK_DIR}/list"
+    cat "${PORTS_FILE}" >> "${WORK_DIR}/list"
+  fi
+
+  cat "${WORK_DIR}/list"
 fi
+
+echo "[custom] 全部防检测加固与订阅增强已完成！"
