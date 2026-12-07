@@ -159,14 +159,13 @@ EOSB
   MOCK_REAL_JQ="${REAL_JQ}" \
   MOCK_SING_BOX="${sb_bin}" \
   WORK_DIR="${work_dir}" \
-  CUSTOM_DIR="${work_dir}/custom" \
   ORIG_INIT="${work_dir}/init.sh" \
   WRAPPED_INIT="${work_dir}/wrapped_init.sh" \
   NGINX_CONF_FILE="${work_dir}/etc_nginx/nginx.conf" \
   JQ_BIN="${work_dir}/jq" \
   CUSTOM_TEST_ONLY="1" \
   ARCH="amd64" \
-  bash "${work_dir}/custom/entrypoint.sh" >/dev/null
+  env -u CUSTOM_DIR bash "${work_dir}/custom/entrypoint.sh" >/dev/null
 }
 
 # ==================== 场景 1：全 12 种协议全开 + 显式端口(含 TCP/UDP 同 443 复用) + 留空离散端口 ====================

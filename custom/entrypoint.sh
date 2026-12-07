@@ -17,7 +17,7 @@ fi
 source "${CUSTOM_DIR}/prepare_env.sh"
 
 # 2. 生成运行时包装脚本（保持原版 /sing-box/init.sh 文件 100% 未修改，后续同步上游零冲突）
-awk '
+CUSTOM_DIR="${CUSTOM_DIR}" awk '
   # 工具函数：字面量全量替换（避免 awk sub/gsub 中 & 的特殊含义）
   function replace_all(str, target, repl,    pos, out, tlen) {
     out = ""
