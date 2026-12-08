@@ -1,50 +1,43 @@
+# 完整参数与部署说明见 custom/README.md
 services:
   sing-box:
-    # 方式 A（推荐）：使用 Fork 仓库自动构建发布的 GHCR 镜像（推送或同步主仓库后自动构建）
     image: ghcr.io/lqdloveworld/sing-box:latest
-
-    # 方式 B（免构建备选）：也可直接使用上游 image: fscarmen/sb，并取消下面两行挂载与入口注释：
+    # 备选上游镜像 fscarmen/sb：取消下方 entrypoint 注释，并在 volumes 增加 ./custom:/sing-box/custom:ro
     # entrypoint: ["/bin/bash", "/sing-box/custom/entrypoint.sh"]
-    # （同时在下方 volumes 中增加一行 - ./custom:/sing-box/custom:ro）
-
     pull_policy: always
     container_name: sing-box
     restart: always
     network_mode: host
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     volumes:
-      # 持久化保存去模板化证书、自动生成的 UUID 与 Reality 密钥对，确保升级/重启容器后客户端无需重拉订阅
-      # （如需使用自有真证书，将证书与私钥命名为 custom.crt 与 custom.key 放入宿主机 ./data/cert/ 目录即可自动生效）
+      # 持久化证书、UUID 与 Reality 密钥（自有证书命名为 custom.crt / custom.key 放入此目录,默认生成）
       - ./data/cert:/sing-box/cert
 
     environment:
-      # ==================== 1. 基础节点与 Argo 订阅配置 ====================
+      # --- 1. 基础与 Argo 订阅 ---
       - SERVER_IP=你的服务器公网IP
       - NODE_NAME=ussv
-      - UUID=请替换为你的随机UUID(或留空首次自动生成并持久化)
-      - CDN=www.visa.com.sg
-      # 本地 Nginx 端口（仅绑定 127.0.0.1 供 Argo 本地回源与伪装回落，严禁对公网放行）
-      # ⚠️ 若使用 Cloudflare Zero Trust 网页后台创建的 Argo Token，此处必须与你在 CF 后台填写的 localhost 回源端口一致（如 8080）！
-      - PORT_NGINX=8080
-      # 固定 Argo 隧道（强烈建议配置固定域名与 Token/JSON；若留空则启用 TryCloudflare 临时隧道）
-      - ARGO_DOMAIN=你的Argo子域名(例如sub.example.com)
-      - ARGO_AUTH=你的ARGO_TOKEN或JSON或CF_API_TOKEN
+      - UUID= # 留空首次自动生成并持久化；也可手动填标准 UUID
+      - CDN= # 优选域名/IP（供 WS 使用，留空默认 openai.com）
+      - PORT_NGINX=8800 # 仅监听 127.0.0.1 勿放行公网；需与 CF Argo 回源端口一致
+      - ARGO_DOMAIN= # 固定 Argo 子域名（如 sub.example.com；与下方同留空走临时隧道）
+      - ARGO_AUTH= # Argo Token / JSON / CF_API_TOKEN
 
-      # ==================== 2. 协议开关与独立端口配置 ====================
-      # 端口填写规则：
-      #   1) 填写具体端口号 -> 严格使用该独立端口（TCP 与 UDP 协议可合法共用同一端口号，如 TCP 8443 + UDP 8443）
-      #   2) 留空不填       -> 按 UUID 确定性派生 12000~62000 之间的离散非连续端口（间隔>=500，重启/升级永不改变）
-      #   部署后执行 `docker exec -it sing-box cat ports` 即可一键查看需在防火墙/安全组放行的端口清单！
-
-      # 【第一梯队：强烈推荐默认开启】（满速直连主力 + 零公网端口暴露保底，兼顾最高网速与最低暴露面）
+      # --- 2. 协议开关与端口（端口留空自动分配固定离散端口；部署后执行 docker exec -it sing-box cat ports 查看放行清单） ---
+      # 推荐默认开启（直连主力 + Argo 保底）
       - XTLS_REALITY=true
-      - PORT_XTLS_REALITY=8443      # 默认使用标准 HTTPS 备用端口 8443，避免与宿主机建站 Nginx(443) 冲突；无建站亦可改 443 或留空
-      - VLESS_WS=true               # 走 Cloudflare Argo 隧道保底与下发订阅，不占用任何公网入站端口
+      - PORT_XTLS_REALITY=8443 # 无建站冲突可改 443 或留空
+      - VLESS_WS=true # 走 Argo 隧道，无需开放公网端口
 
-      # 【第二梯队：按需开启】（仅在本地宽带晚高峰跨国 TCP 严重丢包时开启 UDP/QUIC 提速；平时 TCP 够快建议保持 false）
-      - HYSTERIA2=false             # 开启后自动启用去模板化 ~10 年证书 + HTTP/3 真实静态网页回落伪装
-      - PORT_HYSTERIA2=             # 留空自动分配固定离散 UDP 端口，也可手动指定（如 8443 或 28443）
+      # 弱网可选（晚高峰 TCP 丢包严重时开启）
+      - HYSTERIA2=true
+      - PORT_HYSTERIA2= # TCP/UDP 可共用端口，留空自动分配
 
-      # 【第三梯队：全部保留支持，默认建议关闭】（多开多暴露，仅在特定客户端有刚需时单独设为 true）
+      # 其他协议（按需开启）
       - TUIC=false
       - PORT_TUIC=
       - ANYTLS=false
@@ -55,22 +48,17 @@ services:
       - PORT_H2_REALITY=
       - SHADOWTLS=false
       - PORT_SHADOWTLS=
-      - TROJAN=false                # 开启后自动启用去模板化证书 + 本地静态网页 fallback 回落
+      - TROJAN=false
       - PORT_TROJAN=
       - SHADOWSOCKS=false
       - PORT_SHADOWSOCKS=
       - SNELL=false
       - PORT_SNELL=
-      - VMESS_WS=false              # 已有 VLESS_WS 保底，默认无需重复开启
+      - VMESS_WS=false
 
-      # ==================== 3. 抗主动探测与证书去特征增强（均可留空自动优化） ====================
-      # Reality 借用握手域名：留空自动按 UUID 从 16 个高信誉大厂真实域名池固定选取（告别全网统一的 addons.mozilla.org）
-      # 进阶建议：填写与你 VPS 同机房/同区域 ping < 5ms 且支持 TLS 1.3 + H2 的正规大站域名（如 www.microsoft.com）
-      - REALITY_SNI=
-      # 本地证书协议 (Hy2/TUIC/Trojan/AnyTLS) 使用的真实域名 SNI：留空自动从大厂真实域名池选取（避免假域名 NXDOMAIN 特征）
-      - TLS_SNI=
-      # Reality 私钥与 short_id：留空自动生成并持久化，消除原版空 short_id 特征
-      - REALITY_PRIVATE=
-      - REALITY_SHORT_ID=
-      # 客户端 uTLS 浏览器指纹（默认 chrome，可选 chrome / firefox / safari / ios / edge）
-      - REALITY_FP=chrome
+      # --- 3. 防探测与证书参数（均可留空自动优化） ---
+      - REALITY_SNI= # Reality/ShadowTLS 握手域名（留空从真实域名池派生）
+      - TLS_SNI= # Hy2/TUIC/Trojan/AnyTLS 证书域名（留空从真实域名池派生）
+      - REALITY_PRIVATE= # 留空自动生成并持久化
+      - REALITY_SHORT_ID= # 留空按 UUID 派生 8 位 hex
+      - REALITY_FP=chrome # uTLS 指纹：chrome / firefox / safari / ios / edge

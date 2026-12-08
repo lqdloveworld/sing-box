@@ -7,10 +7,25 @@ CERT_DIR="${WORK_DIR}/cert"
 IDENTITY_FILE="${CERT_DIR}/.custom_identity.env"
 mkdir -p "${CERT_DIR}"
 
+is_valid_uuid() {
+  [[ "$1" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]
+}
+
 # 1. 读取已持久化的节点身份（仅解析受信任的键值对，禁止直接 source 外部文本）
 SAVED_UUID=""
 if [ -s "${IDENTITY_FILE}" ]; then
   SAVED_UUID=$(sed -n 's/^SAVED_UUID=\([0-9a-fA-F-]\{36\}\)$/\1/p' "${IDENTITY_FILE}" | head -n1)
+  if [ -n "${SAVED_UUID}" ] && ! is_valid_uuid "${SAVED_UUID}"; then
+    SAVED_UUID=""
+  fi
+fi
+
+if [ -n "${UUID}" ]; then
+  UUID=$(sed 's/^[[:space:]]*//; s/[[:space:]]*$//' <<< "${UUID}")
+fi
+if [ -n "${UUID}" ] && ! is_valid_uuid "${UUID}"; then
+  echo "[custom] 警告：UUID='${UUID}' 不是标准 UUID 格式，已自动回退为持久化或新生成的 UUID" >&2
+  UUID=""
 fi
 
 if [ -z "${UUID}" ]; then
@@ -138,9 +153,9 @@ fi
 export GRPC_SERVICE_NAME
 
 # 4. 本地 Nginx 端口与全协议独立/离散端口分配
-RAW_NGINX_PORT="${PORT_NGINX:-${START_PORT:-8080}}"
+RAW_NGINX_PORT="${PORT_NGINX:-${START_PORT:-8800}}"
 if [[ ! "${RAW_NGINX_PORT}" =~ ^[0-9]+$ ]] || [ "${RAW_NGINX_PORT}" -lt 100 ] || [ "${RAW_NGINX_PORT}" -gt 65000 ]; then
-  RAW_NGINX_PORT=8080
+  RAW_NGINX_PORT=8800
 fi
 PORT_NGINX="${RAW_NGINX_PORT}"
 START_PORT="${PORT_NGINX}"

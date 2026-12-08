@@ -13,7 +13,7 @@ if [ ! -x "${JQ_BIN}" ] && command -v jq >/dev/null 2>&1; then
   JQ_BIN=$(command -v jq)
 fi
 
-PORT_NGINX="${PORT_NGINX:-${START_PORT:-8080}}"
+PORT_NGINX="${PORT_NGINX:-${START_PORT:-8800}}"
 
 echo "[custom] 正在应用抗主动探测加固、生成手机端专属订阅及防火墙端口清单..."
 

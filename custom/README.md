@@ -63,7 +63,7 @@ docker exec -it sing-box cat ports
 xtls-reality       8443        TCP         ✅ 必须放行 入站 TCP 8443
 hysteria2          28419       UDP         ✅ 必须放行 入站 UDP 28419
 vless-ws-tls       (Argo隧道)  内部回源    🔒 无需开放任何公网端口
-nginx (本地反代)   8080        127.0.0.1   🚫 仅本地监听，严禁公网放行
+nginx (本地反代)   8800        127.0.0.1   🚫 仅本地监听，严禁公网放行
 -------------------------------------------------------------------
 宿主机防火墙一键放行参考命令:
   UFW     : ufw allow 8443/tcp && ufw allow 28419/udp
@@ -87,7 +87,8 @@ docker exec -it sing-box cat list
 | `SERVER_IP` | 必填 | 服务器公网 IPv4 或 IPv6 地址 |
 | `UUID` | 首次自动随机生成并持久化 | 节点认证 UUID 与订阅路径凭据（勿将生产环境真实 UUID 提交到公开仓库） |
 | `NODE_NAME` | `sing-box` | 节点显示名称前缀 |
-| `PORT_NGINX` | `8080` | 本地 Nginx 监听端口（仅绑 `127.0.0.1` 供 Argo 回源，严禁公网放行；**若使用 Cloudflare 后台配置的 Argo Token，必须与 CF 后台设置的回源端口一致**） |
+| `CDN` | `openai.com`（上游原版默认） | Cloudflare 优选域名或 IP（仅用于 `VLESS_WS` / `VMESS_WS` 节点连接地址；留空自动使用上游 `docker_init.sh` 默认值，不受 `REALITY_SNI` / `TLS_SNI` 域名池影响） |
+| `PORT_NGINX` | `8800` | 本地 Nginx 监听端口（仅绑 `127.0.0.1` 供 Argo 回源，严禁公网放行；**若使用 Cloudflare 后台配置的 Argo Token，必须与 CF 后台设置的回源端口一致**） |
 | `ARGO_DOMAIN` / `ARGO_AUTH` | 留空走 TryCloudflare 临时隧道 | 强烈建议配置固定 Argo 子域名与 Token / JSON / CF API Token |
 | `PORT_XTLS_REALITY` 等 10 个 `PORT_<协议>` | 按 `UUID` 确定性派生离散端口 | 单独指定各公网协议端口：`PORT_XTLS_REALITY`、`PORT_HYSTERIA2`、`PORT_TUIC`、`PORT_ANYTLS`、`PORT_GRPC_REALITY`、`PORT_H2_REALITY`、`PORT_SHADOWTLS`、`PORT_TROJAN`、`PORT_SHADOWSOCKS`、`PORT_SNELL` |
 | `REALITY_SNI` | 按 `UUID` 从 16 个大厂真实域名池选取 | Reality 与 ShadowTLS 借用握手域名；推荐手动填与 VPS 同区域低延迟（ping < 5ms）且支持 TLS1.3+H2 的大站 |

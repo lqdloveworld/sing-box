@@ -326,6 +326,7 @@ rm -f "${tmp_cnf}"
 custom_fp=$(openssl x509 -fingerprint -noout -sha256 -in "${W3}/cert/custom.crt")
 
 SERVER_IP="203.0.113.88" \
+UUID="请替换为你的随机UUID" \
 ARGO_DOMAIN="sub.example.com" \
 ARGO_AUTH='{"AccountTag":"a","TunnelSecret":"b","TunnelID":"c"}' \
 HYSTERIA2="true" \
@@ -333,9 +334,11 @@ run_container_boot "${W3}"
 
 loaded_fp=$(openssl x509 -fingerprint -noout -sha256 -in "${W3}/cert/cert.pem")
 [ "${custom_fp}" = "${loaded_fp}" ] || fail "自有证书 custom.crt 未被正确加载"
+w3_uuid=$(sed -n 's/^SAVED_UUID=//p' "${W3}/cert/.custom_identity.env" | head -n1)
+[[ "${w3_uuid}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || fail "非法 UUID 未自动回退为标准 UUID，实际为: ${w3_uuid}"
 assert_contains "${W3}/subscribe/proxies" "sni: edge.my-own-domain.com" "未从自有证书自动提取并应用 TLS_SNI"
-assert_contains "${W3}/etc_nginx/nginx.conf" "127.0.0.1:8080" "PORT_NGINX 留空时默认回退端口应为 8080"
-pass "用户挂载自有证书 (custom.crt / custom.key) 自动识别、域名提取与默认 8080 回源端口验证通过"
+assert_contains "${W3}/etc_nginx/nginx.conf" "127.0.0.1:8800" "PORT_NGINX 留空时默认回退端口应为 8800"
+pass "自有证书 (custom.crt / custom.key) 识别、非法 UUID 回退与默认 8800 回源端口验证通过"
 
 echo ""
 echo "🎉 全部端到端自动化验证项 100% 通过！"
