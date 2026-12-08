@@ -98,6 +98,62 @@ docker exec -it sing-box cat list
 | `REALITY_FP` | `chrome` | 客户端 uTLS 指纹（可选 `chrome`、`firefox`、`safari`、`ios`、`edge`） |
 | `GRPC_SERVICE_NAME` | 按 `UUID` 派生 `svcXXXXXX` | `GRPC_REALITY` 的 `serviceName`，替换原版固定的 `grpc` 字符串 |
 
+### 核心参数获取与实测优选（Linux）
+
+> 这 4 项均支持**留空自动处理**；如需手动指定或调优，按以下 Linux 命令实测后填入 `docker-compose.yml` 即可。
+
+#### 1. `UUID`：生成与查看
+```bash
+# 生成标准 UUID（VPS 原生零依赖）
+cat /proc/sys/kernel/random/uuid
+
+# 容器已运行时，生成新 UUID 或查看当前持久化 UUID
+docker exec sing-box /sing-box/sing-box generate uuid
+docker exec sing-box cat /sing-box/cert/.custom_identity.env
+```
+- **注意**：修改 `UUID` 会同时改变订阅路径与留空自动分配的离散端口，改完重建容器后需重新执行 `docker exec -it sing-box cat ports` 更新防火墙并重新导入订阅。
+
+#### 2. `CDN`：测速与验证（仅用于 `VLESS_WS` / `VMESS_WS`）
+- **必须在国内本地网络（关闭代理）实测，不要在海外 VPS 上测**；仅填**纯域名或 IPv4**（不要带 `https://`、`:443` 或 IPv6 字面量）。日常直连为主时留空默认 `openai.com` 即可。
+```bash
+# 1) 本地（关代理）测常见 Cloudflare 优选域名耗时，选 HTTP 非 000 且 TCP/TLS 最低的
+#    （单宽带追求极限速度可用 XIU2/CloudflareSpeedTest 测出 0 丢包最快 IPv4）
+for h in openai.com www.visa.com.sg icook.hk www.shopify.com time.is; do
+  curl -so /dev/null -w "$h %{time_connect} %{time_appconnect} %{http_code}\n" --max-time 3 "https://$h"
+done | awk '{printf "%-18s TCP:%6.1fms  TLS:%6.1fms  HTTP:%s\n", $1, $2*1000, $3*1000, $4}'
+
+# 2) 部署后验活：确认所选 CDN 能经 Cloudflare 正常连回你的 Argo 隧道（返回 HTTP/2 200 即有效）
+curl -I --max-time 5 --connect-to <你的ARGO_DOMAIN>:443:<优选域名或IP>:443 "https://<你的ARGO_DOMAIN>/"
+```
+
+#### 3. `REALITY_SNI`：VPS 实测优选（供 Reality / ShadowTLS 使用）
+- **选型标准**：在 **VPS 上**实测延迟最低（`< 10ms` 最佳），443 端口满足 `TLSv1.3` + `X25519` + `h2` + 证书校验 `0 (ok)`，且**国内直连未被墙**（禁填 Google/YouTube/GitHub/OpenAI 等），避开 `addons.mozilla.org`。
+```bash
+# 1) 在 VPS 上批量筛选内置白名单域名（也可自行替换为其他候选域名），按 TCP 延迟升序排列（单位：ms）
+for d in www.microsoft.com learn.microsoft.com www.apple.com developer.apple.com aws.amazon.com s0.awsstatic.com d1.awsstatic.com www.bing.com www.ibm.com www.thunderbird.net www.nvidia.com www.amd.com www.intel.com www.oracle.com www.cisco.com; do
+  out=$(timeout 3 openssl s_client -connect "$d:443" -servername "$d" -tls1_3 -alpn h2 -groups X25519 </dev/null 2>/dev/null)
+  echo "$out" | grep -q "TLSv1.3" && echo "$out" | grep -q "ALPN protocol: h2" && echo "$out" | grep -q "Verify return code: 0 (ok)" || continue
+  curl -so /dev/null -w "$d %{time_connect} %{time_appconnect} %{http_code}\n" --http2 --tlsv1.3 --max-time 3 "https://$d/" 2>/dev/null || true
+done | sort -k2 -n | awk '$4 != "000" {printf "%-22s TCP:%6.1fms  TLS:%6.1fms  HTTP:%s\n", $1, $2*1000, $3*1000, $4}'
+
+# 2) 取排名前 3 的域名在 ==国内本地== （关代理）确认未被墙（200 或同域名 301/302 均正常，优先选直返 200 且非 Cloudflare 的低延迟域名）
+curl -I --max-time 3 https://<候选域名>
+```
+
+#### 4. `TLS_SNI`：选择原则（供 `HYSTERIA2` / `TUIC` / `TROJAN` / `ANYTLS` 使用）
+- **与 `REALITY_SNI` 的区别**：VPS **不会**连接该域名，仅用于签发容器本地证书与客户端明文 SNI，**无需在 VPS 上测延迟**。
+- **选择原则**：
+  1. **默认自签模式**：推荐留空（自动从白名单池派生，且自动与 `REALITY_SNI` 错开）；如需手动选，只需满足 **国内直连不墙 + 与 `REALITY_SNI` 不同**，开启 `HYSTERIA2`/`TUIC` 时优先选原生支持 HTTP/3 (`h3`) 的域名：
+     ```bash
+     # 在国内本地（关代理）检查域名是否可直连且原生支持 HTTP/3 (h3)
+     for d in www.bing.com www.apple.com www.microsoft.com aws.amazon.com; do
+       h3=$(curl -sI --max-time 3 "https://$d" | grep -i '^alt-svc:' | tr -d '\r' | grep -o 'h3[^;,]*' | head -n1)
+       printf "%-22s %s\n" "$d" "${h3:-无 h3 或超时}"
+     done
+     ```
+  2. **自有证书模式**：挂载 `./data/cert/custom.crt` 后留空即可自动提取；通配符证书可填对应子域名（如 `edge.example.com`）。
+- **注意**：修改 `TLS_SNI` 重启容器后会自动重签证书，**客户端必须刷新订阅**同步新指纹。
+
 ### 可选进阶：挂载自有真实域名证书
 如果你希望为 `Hysteria2` / `TUIC` / `Trojan` / `AnyTLS` 使用你自己域名的真实 CA 证书（提示：建议通过 DNS-01 申请通配符证书 `*.example.com`，不要添加指向 VPS 真实 IP 的公开 DNS `A` 记录，以防通过公开 CT 日志反查 IP）：
 1. 将证书链与私钥分别命名为 `custom.crt` 和 `custom.key`，放入宿主机 `./data/cert/` 目录；

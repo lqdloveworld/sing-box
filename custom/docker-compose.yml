@@ -12,7 +12,7 @@ services:
       driver: "json-file"
       options:
         max-size: "10m"
-        max-file: "3"
+        max-file: "5"
     volumes:
       # 持久化证书、UUID 与 Reality 密钥（自有证书命名为 custom.crt / custom.key 放入此目录,默认生成）
       - ./data/cert:/sing-box/cert
@@ -58,7 +58,7 @@ services:
 
       # --- 3. 防探测与证书参数（均可留空自动优化） ---
       - REALITY_SNI= # Reality/ShadowTLS 握手域名（留空从真实域名池派生）
-      - TLS_SNI= # Hy2/TUIC/Trojan/AnyTLS 证书域名（留空从真实域名池派生）
+      - TLS_SNI= # Hy2/TUIC/Trojan/AnyTLS 证书域名（留空从真实域名池派生）,与REALITY_SNI要不同，如果协议不可用，使用www.apple.com
       - REALITY_PRIVATE= # 留空自动生成并持久化
       - REALITY_SHORT_ID= # 留空按 UUID 派生 8 位 hex
       - REALITY_FP=chrome # uTLS 指纹：chrome / firefox / safari / ios / edge
