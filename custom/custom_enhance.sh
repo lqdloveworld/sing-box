@@ -117,19 +117,105 @@ if [ -n "${ACTUAL_ARGO_DOMAIN}" ]; then
   SELF_DOMAIN_RULE="  - DOMAIN,${ACTUAL_ARGO_DOMAIN},DIRECT"
 fi
 
-# 4. 基于原版 proxies 在内存中构建手机端订阅（原版 /clash、/proxies 等全部订阅保持不变）
+# 4. 修复原版 proxies/clash 兼容性与自引用死锁，并生成手机端专属订阅
 if [ -s "${SUB_DIR}/proxies" ]; then
-  MOBILE_PROXIES_FILE=$(mktemp)
-  cp -f "${SUB_DIR}/proxies" "${MOBILE_PROXIES_FILE}"
-
-  # 修复移动端严格 YAML 解析器兼容性与 Argo 443 TLS
-  sed -E -i 's/flow:[[:space:]]*,[[:space:]]*//g' "${MOBILE_PROXIES_FILE}"
-  sed -E -i "s/max-connections:[[:space:]]*'([0-9]+)'/max-connections: \1/g; s/min-streams:[[:space:]]*'([0-9]+)'/min-streams: \1/g" "${MOBILE_PROXIES_FILE}"
-  if [ -n "${ACTUAL_ARGO_DOMAIN}" ] && grep -q 'vmess-ws.*port: 80,.*tls: false' "${MOBILE_PROXIES_FILE}"; then
-    sed -E -i "/vmess-ws/ s#port: 80, (uuid: [^,]+, udp: true,) tls: false,#port: 443, \1 tls: true, servername: ${ACTUAL_ARGO_DOMAIN},#" "${MOBILE_PROXIES_FILE}"
+  # 4a. 修复原版 proxies 中严格 YAML 解析器兼容性（空 flow、字符串整型）与 Argo 443 TLS
+  sed -E -i 's/flow:[[:space:]]*,[[:space:]]*//g' "${SUB_DIR}/proxies"
+  sed -E -i "s/max-connections:[[:space:]]*'([0-9]+)'/max-connections: \1/g; s/min-streams:[[:space:]]*'([0-9]+)'/min-streams: \1/g" "${SUB_DIR}/proxies"
+  if [ -n "${ACTUAL_ARGO_DOMAIN}" ] && grep -q 'vmess-ws.*port: 80,.*tls: false' "${SUB_DIR}/proxies"; then
+    sed -E -i "/vmess-ws/ s#port: 80, (uuid: [^,]+, udp: true,) tls: false,#port: 443, \1 tls: true, servername: ${ACTUAL_ARGO_DOMAIN},#" "${SUB_DIR}/proxies"
   fi
 
-  # 区分直连高速节点与 Argo CDN 保底节点，避免日常测速误切慢速 CDN，并消除多端口高频并发心跳
+  # 4b. 加固原版 /clash（保留上游策略组与规则集，破除 proxy-providers 自引用 EOF 死锁与重建旧缓存卡死）
+  if [ -s "${SUB_DIR}/clash" ]; then
+    PROXIES_VER=$(sha256sum "${SUB_DIR}/proxies" | awk '{print substr($1, 1, 8)}')
+    HAS_SELF_RULE=0
+    HAS_SELF_DNS=0
+    HAS_PP_DIRECT=0
+    HAS_PSN_ALIDNS=0
+    if [ -n "${ACTUAL_ARGO_DOMAIN}" ]; then
+      grep -Fq "DOMAIN,${ACTUAL_ARGO_DOMAIN},DIRECT" "${SUB_DIR}/clash" && HAS_SELF_RULE=1 || true
+      grep -Fq "\"${ACTUAL_ARGO_DOMAIN}\":" "${SUB_DIR}/clash" && HAS_SELF_DNS=1 || true
+    fi
+    awk '
+      /^proxy-providers:/ { in_pp = 1; next }
+      /^[^[:space:]#]/ { in_pp = 0 }
+      in_pp && /^[[:space:]]*proxy:[[:space:]]*DIRECT[[:space:]]*$/ { found = 1 }
+      END { exit (found ? 0 : 1) }
+    ' "${SUB_DIR}/clash" && HAS_PP_DIRECT=1 || true
+    awk '
+      /^[[:space:]]*proxy-server-nameserver:[[:space:]]*$/ { in_psn = 1; next }
+      in_psn && !/^[[:space:]]*-/ { in_psn = 0 }
+      in_psn && index($0, "dns.alidns.com") > 0 { found = 1 }
+      END { exit (found ? 0 : 1) }
+    ' "${SUB_DIR}/clash" && HAS_PSN_ALIDNS=1 || true
+
+    awk \
+      -v ver="${PROXIES_VER}" \
+      -v domain="${ACTUAL_ARGO_DOMAIN}" \
+      -v has_self_rule="${HAS_SELF_RULE}" \
+      -v has_self_dns="${HAS_SELF_DNS}" \
+      -v has_pp_direct="${HAS_PP_DIRECT}" \
+      -v has_psn_alidns="${HAS_PSN_ALIDNS}" '
+      BEGIN { in_pp = 0 }
+      {
+        sub(/\r$/, "")
+        line = $0
+
+        if (line ~ /^proxy-providers:/) {
+          in_pp = 1
+        } else if (line ~ /^[^[:space:]#]/) {
+          in_pp = 0
+        }
+
+        # proxy-providers 强制直连拉取并附带内容版本摘要（配置变化时自动失效旧缓存，避免死锁报 EOF）
+        if (in_pp && line ~ /^[[:space:]]*url:[[:space:]]*["'\'']?https?:\/\/[^[:space:]"'\''?]+\/proxies(\?v=[0-9a-f]+)?["'\'']?[[:space:]]*$/) {
+          sub(/\?v=[0-9a-f]+/, "", line)
+          sub(/\/proxies/, "/proxies?v=" ver, line)
+          print line
+          if (!has_pp_direct) {
+            match(line, /^[[:space:]]*/)
+            print substr(line, 1, RLENGTH) "proxy: DIRECT"
+            has_pp_direct = 1
+          }
+          next
+        }
+
+        # rules 顶部注入自身订阅域名直连，避免刷新订阅走自身代理回环
+        if (domain != "" && !has_self_rule && line ~ /^rules:[[:space:]]*$/) {
+          print line
+          print "  - DOMAIN," domain ",DIRECT"
+          has_self_rule = 1
+          next
+        }
+
+        # nameserver-policy 补充自身订阅域名走国内 DoH，避免代理不可用时解析死锁
+        if (domain != "" && !has_self_dns && line ~ /^[[:space:]]*nameserver-policy:[[:space:]]*$/) {
+          match(line, /^[[:space:]]*/)
+          indent = substr(line, 1, RLENGTH)
+          print line
+          print indent "  \"" domain "\":"
+          print indent "    - https://dns.alidns.com/dns-query"
+          print indent "    - https://doh.pub/dns-query"
+          has_self_dns = 1
+          next
+        }
+
+        # proxy-server-nameserver 补充阿里 DoH 冗余，避免单一 doh.pub 抖动导致节点域名解析失败
+        if (!has_psn_alidns && line ~ /^[[:space:]]*proxy-server-nameserver:[[:space:]]*$/) {
+          match(line, /^[[:space:]]*/)
+          print line
+          print substr(line, 1, RLENGTH) "  - https://dns.alidns.com/dns-query"
+          has_psn_alidns = 1
+          next
+        }
+
+        print line
+      }
+    ' "${SUB_DIR}/clash" > "${SUB_DIR}/clash.tmp" && mv -f "${SUB_DIR}/clash.tmp" "${SUB_DIR}/clash"
+  fi
+
+  # 4c. 基于已修复的 proxies 构建手机端单文件订阅（区分直连高速节点与 Argo CDN 保底节点）
   ALL_NODE_LINES=""
   DIRECT_NODE_LINES=""
   WS_NODE_LINES=""
@@ -147,15 +233,14 @@ if [ -s "${SUB_DIR}/proxies" ]; then
     if ! grep -Eiq '🇭🇰|港|hk|hongkong|hong kong' <<< "${nname}"; then
       AI_NODE_LINES+="${entry}"
     fi
-  done < "${MOBILE_PROXIES_FILE}"
+  done < "${SUB_DIR}/proxies"
 
   [ -z "${AI_NODE_LINES}" ] && AI_NODE_LINES="${ALL_NODE_LINES}"
   FAST_POOL_LINES="${DIRECT_NODE_LINES:-${ALL_NODE_LINES}}"
   FALLBACK_POOL_LINES="${DIRECT_NODE_LINES}${WS_NODE_LINES}"
   [ -z "${FALLBACK_POOL_LINES}" ] && FALLBACK_POOL_LINES="${ALL_NODE_LINES}"
 
-  PROXIES_BODY=$(sed '1d' "${MOBILE_PROXIES_FILE}")
-  rm -f "${MOBILE_PROXIES_FILE}"
+  PROXIES_BODY=$(sed '1d' "${SUB_DIR}/proxies")
 
   cat > "${SUB_DIR}/clash-mobile" << EOF
 mixed-port: 7890

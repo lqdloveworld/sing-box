@@ -97,7 +97,7 @@ case "$url" in
     emit '{"status":"ok"}'
     ;;
   *client_template*/clash)
-    emit $'proxy-providers:\n  p1:\n    url: PROXY_PROVIDERS_URL\nproxy-groups:\n  - name: NODE_NAME\n'
+    emit $'dns:\n  nameserver-policy:\n    "geosite:cn":\n      - https://dns.alidns.com/dns-query\n  proxy-server-nameserver:\n    - https://doh.pub/dns-query\nproxy-providers:\n  NODE_NAME:\n    type: http\n    url: PROXY_PROVIDERS_URL\nproxy-groups:\n  - name: NODE_NAME\nrules:\n  - GEOIP,CN,DIRECT\n  - MATCH,NODE_NAME\n'
     ;;
   *client_template*/sing-box)
     emit '{"outbounds":[ "<OUTBOUND_REPLACE>", {"type":"selector","tag":"select","outbounds":["<NODE_REPLACE>"]} ]}'
@@ -256,7 +256,15 @@ pass "服务端抗探测加固 (short_id / Hysteria2 masquerade / Trojan fallbac
 assert_not_contains "${W1}/subscribe/proxies" "addons.mozilla.org" "proxies 残留 addons.mozilla.org"
 assert_not_contains "${W1}/subscribe/proxies" "client-fingerprint: firefox" "proxies 残留 firefox 指纹"
 assert_not_contains "${W1}/subscribe/proxies" 'short-id: ""' "proxies 残留空 short-id"
+assert_not_contains "${W1}/subscribe/proxies" "flow: ," "proxies 残留空 flow 语法错误"
+assert_not_contains "${W1}/subscribe/proxies" "max-connections: '8'" "proxies 残留字符串型 max-connections"
 assert_contains "${W1}/subscribe/proxies" "short-id: \"${sid_val}\"" "proxies 未同步 short_id"
+
+assert_contains "${W1}/subscribe/clash" "    proxy: DIRECT" "clash proxy-providers 缺少 proxy: DIRECT 防自引用死锁"
+assert_contains "${W1}/subscribe/clash" "/proxies?v=" "clash proxy-providers URL 缺少内容版本摘要"
+assert_contains "${W1}/subscribe/clash" "  - DOMAIN,sub.example.com,DIRECT" "clash rules 缺少自身订阅域名直连规则"
+assert_contains "${W1}/subscribe/clash" '    "sub.example.com":' "clash nameserver-policy 缺少自身订阅域名国内 DoH"
+assert_contains "${W1}/subscribe/clash" "    - https://dns.alidns.com/dns-query" "clash proxy-server-nameserver 缺少阿里 DoH 冗余"
 
 assert_not_contains "${W1}/subscribe/sing-box" "addons.mozilla.org" "sing-box 订阅残留 addons.mozilla.org"
 assert_contains "${W1}/subscribe/sing-box" "\"short_id\": \"${sid_val}\"" "sing-box 订阅未同步 short_id"
